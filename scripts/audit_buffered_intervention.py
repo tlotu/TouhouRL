@@ -13,7 +13,7 @@ import numpy as np
 from agent.boundary_control import feasible_actions
 from agent.direction_buffer import DirectionBuffer
 from agent.forward_model import ForwardModel, scene_from_observation
-from agent.laser_shadow import BUFFERED_LEAF_CONFIG, BUFFERED_REUSE_CONFIG
+from agent.laser_shadow import BUFFERED_LEAF_CONFIG, BUFFERED_REUSE_CONFIG, BUFFERED_TIMING_CONFIG, SHADOW_CONFIG
 from agent.short_planner import HOLD, SHORT_HORIZON, TTC_HORIZON, VECTORS
 from agent.swept_collision import SweptCollision
 from env.action_emulator import DIRECTIONS
@@ -25,11 +25,25 @@ DEADLINE = .0166
 PADDING = BUFFERED_LEAF_CONFIG['clearance_px']
 
 
-def transitions(path, *, allow_earlier=False):
+def transitions(path, *, allow_earlier=False, include_legacy_shadows=False, cached_shadow=False, budget_student=None):
     with path.open('rb') as stream:
         header = json.loads(next(stream))
         configs = (BUFFERED_LEAF_CONFIG, BUFFERED_REUSE_CONFIG) if allow_earlier else (BUFFERED_LEAF_CONFIG,)
-        if (header.get('planner_shadow') not in configs
+        if include_legacy_shadows:
+            configs += (SHADOW_CONFIG, BUFFERED_TIMING_CONFIG)
+        accepted = header.get('planner_shadow') in configs
+        if cached_shadow:
+            accepted = (header.get('planner_cache_mode') == 'shadow'
+                        and header.get('planner_cache_config', {}).get('contract') == 'laser-cached-ttc-v1'
+                        and header.get('task') == 'stage06-young-demon-lord-character01-lunatic'
+                        and header.get('policy') == 'laser_ppo_deterministic_held'
+                        and header.get('input_timing_contract') is None)
+        if budget_student is not None:
+            accepted = (header.get('budget_student_shadow') == budget_student
+                        and header.get('collection') == 'laser_ppo_budget_student_shadow'
+                        and header.get('policy') == 'laser_ppo_deterministic_held'
+                        and header.get('task') == 'stage06-young-demon-lord-character01-lunatic')
+        if (not accepted
                 or header.get('input_timing_contract') not in (None, INPUT_TIMING_CONTRACT)):
             raise ValueError('Expected a sequential buffered leaf shadow log')
         rows = None
@@ -314,3 +328,4 @@ def main():
 
 if __name__ == '__main__':
     main()
+

@@ -67,7 +67,7 @@ def verify_layer(scene, model, belief, sequences, parents, final):
     return best
 
 
-def small_search(scene, belief, ranking, depth):
+def small_search(scene, belief, ranking, depth, *, verified=None, select_verified=None):
     model = SweptCollision(replace(scene, player_radius=scene.player_radius + PADDING))
     state = min(belief, key=lambda q: (q.requested, q.applied, q.pending))
     parents = {(): (model.clearance_cap, 0., state.requested)}
@@ -81,7 +81,15 @@ def small_search(scene, belief, ranking, depth):
         parents = {seq: (gap, turn, heading) for _, seq, gap, turn, heading, _ in best.values()}
         if layer + 1 < depth:
             sequences = [seq + (move,) for seq in parents for move in range(len(VECTORS))]
-    # Choose the first verified proposal in the supplied order in both arms.
+    if verified is not None:
+        verified.update(best.keys())
+    if select_verified is not None:
+        geometry = {a: (best[a][2], best[a][5]) for a in ranking if a in best}
+        selected = select_verified(geometry)
+        if selected not in geometry:
+            raise ValueError('Selector returned an unverified action')
+        ranking = (selected,)
+    # The default uses the first verified proposal in the supplied order.
     for action in ranking:
         if action in best:
             _, seq, gap, turn, _, ttc = best[action]

@@ -24,6 +24,8 @@ def main():
     parser.add_argument('--candidate-slack',type=float,default=1.,
                         help='Evaluation-only clearance loss from best, in pixels (0-8)')
     planners=parser.add_mutually_exclusive_group()
+    planners.add_argument('--budget-student-shadow',nargs='?',const='original',choices=('original','motion-delta'),
+                          help='Profile the frozen two-proposal student while the baseline sends input')
     planners.add_argument('--planner-shadow',action='store_true',
                           help='Log budgeted planner proposals alongside baseline actions')
     planners.add_argument('--planner-buffered-shadow',action='store_true',
@@ -46,7 +48,7 @@ def main():
         parser.error('Select the declared laser task and valid episode/focus settings')
     if args.planner_switch_guard and not (args.planner_cache_shadow or args.planner_intervene):
         parser.error('Planner switch guard requires a cached planner mode')
-    if args.profile_input and not (args.planner_buffered_shadow or args.planner_async_shadow):
+    if args.profile_input and not (args.planner_buffered_shadow or args.planner_async_shadow or args.budget_student_shadow):
         parser.error('Input profiling requires buffered or async planner shadow mode')
     if args.batch_multi_key_input and not args.profile_input:
         parser.error('Multi-key batching requires --profile-input in buffered planner shadow mode')
@@ -89,6 +91,28 @@ def main():
 
     archive=Path(args.resume)/'model.zip'
     model_hash=hashlib.sha256(archive.read_bytes()).hexdigest()
+    if args.budget_student_shadow:
+        import torch
+        from scripts.live_budget_shadow import BudgetStudentShadow
+        from scripts.correct_budget_ranker import PREVIOUS, load_student
+        import json
+        from scripts.train_replay_hrl import BASE, digest
+        report = json.loads((PREVIOUS/'report.json').read_text())
+        parent = report['pooled']
+        if model_hash!=report['sources'][str(BASE)] or config['hold_frames']!=4 or args.batch_multi_key_input:
+            parser.error('Student requires its frozen actor, four-frame holds and sequential input')
+        torch.set_num_threads(1)
+        ranker = load_student(PREVIOUS,parent['checkpoint'],parent['sha256'],parent['inputs'])
+        controller = BudgetStudentShadow
+        shadow_config = {'budget_student_shadow':parent['sha256']}
+        feature_transform = None
+        if args.budget_student_shadow == 'motion-delta':
+            from scripts.compare_motion_shadow import load_models
+            from scripts.train_budget_motion_delta import augment
+            models, hashes = load_models()
+            ranker = models['motion']
+            feature_transform = augment
+            shadow_config.update(budget_student_shadow=hashes['motion'], budget_comparison=hashes)
     cached_mode = 'intervene' if args.planner_intervene else 'shadow' if args.planner_cache_shadow else None
     if cached_mode:
         from agent.laser_cached import CACHE_CONFIG,CachedLaserCommitment
@@ -131,6 +155,12 @@ def main():
                 cached_options = {'sample_status':lambda:(session.sample.frame,session.sample_received_at),
                                   'read_frame':reader.frame,'intervene':cached_mode=='intervene',
                                   'read_direction':switch_direction}
+            if args.budget_student_shadow:
+                def sample_read_interval():
+                    duration = session.timing.get('sample_read_seconds')
+                    return (session.sample_received_at-duration, duration) if duration is not None else (None,None)
+                cached_options = dict(ranker=ranker,capture_started=sample_read_interval,
+                                      feature_transform=feature_transform)
             logits=learner.action_logits
             if args.planner_buffered_shadow or args.planner_async_shadow:
                 def capture_started():
@@ -156,6 +186,8 @@ def main():
                 collection='laser_ppo_buffered_leaf_shadow'
             if args.planner_async_shadow:
                 collection='laser_ppo_async_shadow'
+            if args.budget_student_shadow:
+                collection='laser_ppo_budget_student_shadow'
             if cached_mode:
                 collection=f'laser_ppo_cached_{cached_mode}_evaluation'
             if cached_mode == 'intervene':

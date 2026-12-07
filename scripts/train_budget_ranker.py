@@ -96,25 +96,40 @@ def fit(rows, emphasis=None, preference_only=0):
 
 
 class StudentEnv(CoverageEnv):
+    def _rank_features(self, obs, prior):
+        return direction_features(self.scene, obs, self.belief, prior)
+
+    def _search_pair(self, top, details):
+        return small_search(self.scene, self.belief, top, 2)
+
+    def _rank_scored(self, scores, features, allowed):
+        return sorted(allowed, key=lambda a: (-scores[a], a))[:2], {}
+
     def _plan_options(self, obs):
         start = perf_counter()
         prior = self.worker.logits(obs)
         allowed = feasible_actions(obs, HOLD)
-        scores = prior
-        if self.model is not None:
-            features = direction_features(self.scene, obs, self.belief, prior)
+        details = {}
+        if self.model is None:
+            top = sorted(allowed, key=lambda a: (-prior[a], a))[:2]
+        else:
+            features = self._rank_features(obs, prior)
             with torch.inference_mode():
-                scores = self.model(torch.from_numpy(features)).numpy()
-        top = sorted(allowed, key=lambda action: (-scores[action], action))[:2]
-        choices, checked = small_search(self.scene, self.belief, top, 2)
+                x = torch.from_numpy(features)
+                if hasattr(self.model, 'rank_two'):
+                    top, details = self.model.rank_two(x, allowed)
+                else:
+                    scores = self.model(x).numpy()
+                    top, details = self._rank_scored(scores, features, allowed)
+        choices, checked = self._search_pair(top, details)
         ms = (perf_counter() - start) * 1000
-        self.audit.append(dict(frame=self.frame, shortlist=top, checked=checked, ms=ms))
+        self.audit.append(dict(frame=self.frame, shortlist=top, checked=checked, ms=ms, **details))
         return choices, checked, ms
 
 
-def rollout(anchor, delay, model, duration=None):
+def rollout(anchor, delay, model, duration=None, *, env_class=StudentEnv):
     env, _ = restore(anchor, duration=duration)
-    env.__class__ = StudentEnv
+    env.__class__ = env_class
     env.fixed_delay, env.model, env.audit = delay, model, []
     env._prepare()
     while True:
@@ -226,6 +241,7 @@ def main():
 
 if __name__ == '__main__':
     main()
+
 
 
 

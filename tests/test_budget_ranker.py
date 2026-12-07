@@ -9,6 +9,8 @@ from agent.direction_buffer import DirectionBuffer
 from agent.forward_model import Scene
 from scripts.train_budget_ranker import metrics
 from scripts.train_budget_groups import different_scores
+from scripts.train_budget_branches import choose_roots
+from scripts.evaluate_budget_local_gate import reorder
 
 
 class RankerTests(unittest.TestCase):
@@ -36,3 +38,20 @@ class RankerTests(unittest.TestCase):
                                  ([60, 60], False), ([32, 60], True)]:
             row = (None, None, None, None, np.array(scores), None)
             self.assertEqual(different_scores(row), expected)
+
+    def test_branch_roots_preserve_teacher_and_only_use_verified_alternatives(self):
+        self.assertEqual(choose_roots({1, 2}, 0), [])
+        self.assertEqual(choose_roots({1}, 1), [])
+        actual = choose_roots({0, 1, 3, 4}, 1)
+        self.assertEqual(actual[0], 1)
+        self.assertEqual(len(set(actual)), 3)
+        self.assertTrue(set(actual) <= {0, 1, 3, 4})
+
+    def test_local_gate_preserves_membership_and_respects_score_thresholds(self):
+        top = [1, 0]
+        base = [0., .5, -2.]
+        continuation = [2., 1., 99.]
+        self.assertEqual(reorder(top, base, continuation, .5, 0.), [0, 1])
+        self.assertEqual(reorder(top, base, continuation, .49, 0.), top)
+        self.assertEqual(reorder(top, base, continuation, None, 1.), top)
+        self.assertEqual(reorder([1], base, continuation, None, 0.), [1])

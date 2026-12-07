@@ -29,9 +29,10 @@ TEST = Path('runs', PREFIX + 'input-profile.jsonl')
 DIAGNOSTICS = (364, 380, 384, 396, 412, 416)
 
 
-def load_capture(path, checkpoint_hash):
+def load_capture(path, checkpoint_hash, *, include_legacy_shadows=False, cached_shadow=False, budget_student=None):
     episodes = []
-    for header, rows, _ in transitions(path, allow_earlier=True):
+    for header, rows, _ in transitions(path, allow_earlier=True, include_legacy_shadows=include_legacy_shadows,
+                                      cached_shadow=cached_shadow, budget_student=budget_student):
         if (header.get('model_sha256') != checkpoint_hash or header.get('hold_frames') != HOLD
                 or header.get('laser_filter', {}).get('observation_contract') != LASER_OBSERVATION_CONTRACT):
             raise ValueError(f'Incompatible capture: {path}')
@@ -225,3 +226,4 @@ def main():
 
 if __name__ == '__main__':
     main()
+
