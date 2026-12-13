@@ -74,7 +74,7 @@ def top_two_penalty(scores, legal, targets, weights, margin):
     return (F.relu(second + margin - chosen) * weights).sum() / weights.sum()
 
 
-def train(base, rows, order_pairs=None, *, weight_inputs=None, top_two=None):
+def train(base, rows, order_pairs=None, *, weight_inputs=None, top_two=None, order_weights=None):
     x = torch.tensor([r['features'] for r in rows])
     legal = torch.tensor([r['legal'] for r in rows])
     targets = torch.tensor([r.get('training_target', r['teacher']) for r in rows])
@@ -96,7 +96,9 @@ def train(base, rows, order_pairs=None, *, weight_inputs=None, top_two=None):
             features, winner, other = order_pairs
             scores = model(features)
             idx = torch.arange(len(winner))
-            loss = loss + F.softplus(scores[idx, other] - scores[idx, winner]).mean() / len(distinct)
+            penalties = F.softplus(scores[idx, other] - scores[idx, winner])
+            order_loss = (penalties if order_weights is None else penalties * order_weights).mean()
+            loss = loss + order_loss / len(distinct)
         if top_two is not None:
             features, legal_moves, actions, sample_weights, margin = top_two
             loss = loss + top_two_penalty(model(features), legal_moves, actions, sample_weights, margin)

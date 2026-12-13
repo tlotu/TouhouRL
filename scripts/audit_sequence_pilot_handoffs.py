@@ -85,10 +85,10 @@ def prefix_trials(donor, receiver):
             raise ValueError('Successful donor ended before a successful prefix was found')
 
 
-def inspect(ep, worker, case, gate, models):
+def inspect(ep, worker, case, gate, models, *, env_class=RankedDeparture):
     anchor = CoverageEnv([ep], worker, verify=True)
     anchor.reset(seed=0, options=dict(episode=0, frame=case['start'], delay=case['delay']))
-    envs = {name: prepare(anchor, model, gate, case['delay']) for name, model in models.items()}
+    envs = {name: prepare(anchor, model, gate, case['delay'], env_class=env_class) for name, model in models.items()}
     old, new = envs.values()
     match_state(old, new)
     while selected(old) == selected(new):

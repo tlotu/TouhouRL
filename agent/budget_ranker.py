@@ -57,3 +57,31 @@ class DirectionRanker(nn.Module):
         action = self.encoder(x)
         context = action.amax(dim=-2, keepdim=True).expand_as(action)
         return self.readout(torch.cat((action, context), dim=-1)).squeeze(-1)
+
+
+class RightIdleRanker(nn.Module):
+    """Learn a score difference from the existing right and idle features."""
+    def __init__(self, base, *, preserve_pair=False):
+        super().__init__()
+        self.base = base.requires_grad_(False)
+        self.adjust = nn.Linear(2 * base.encoder[0].in_features, 1)
+        nn.init.zeros_(self.adjust.weight)
+        nn.init.zeros_(self.adjust.bias)
+        self.preserve_pair = preserve_pair
+
+    def forward(self, x):
+        original = self.base(x)
+        features = torch.cat((x[..., 0, :], x[..., 3, :]), dim=-1)
+        delta = self.adjust(features).squeeze(-1)
+        idle, right = original[..., 0], original[..., 3]
+        output = original.clone()
+        if self.preserve_pair:
+            other = original[..., (1, 2, 4, 5, 6, 7, 8)].amax(-1)
+            # Strict separation preserves the legal shortlist even at boundaries and ties.
+            swap = (torch.minimum(idle, right) > other) & ((right > idle) != (right + delta > idle - delta))
+            output[..., 0] = torch.where(swap, right, idle)
+            output[..., 3] = torch.where(swap, idle, right)
+        else:
+            output[..., 0] = idle - delta
+            output[..., 3] = right + delta
+        return output

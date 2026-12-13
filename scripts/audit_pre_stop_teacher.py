@@ -32,7 +32,7 @@ def student_finish(origin):
     return dict(end=env.frame, outcome=info['outcome'], position=env.position.tolist())
 
 
-def inspect_teacher(origin, stop, *, describe_state=None):
+def inspect_teacher(origin, stop, *, describe_state=None, shortlist_only=False):
     baseline = student_finish(origin)
     if stop is not None and any(baseline[k] != stop[k] for k in baseline):
         raise ValueError('Student-only endpoint differs')
@@ -54,18 +54,26 @@ def inspect_teacher(origin, stop, *, describe_state=None):
         if describe_state is not None:
             row.update(describe_state(env))
         steps.append(row)
-        if not routes:
+        if shortlist_only:
+            row['wide_first_actions'] = sorted({rt.actions[0] for rt in routes})
+            routes = [rt for rt in routes if rt.actions[0] in env.full_ranking[:2]]
+        if routes:
+            route = max(routes, key=lambda rt: _score(rt, None, TTC_WEIGHT))
+            action = route.actions[0]
+            row['planned_frames'] = len(route.actions)*HOLD
+        elif shortlist_only and env.choices:
+            action = row['student']
+            row['student_fallback'] = True
+        else:
             reason = 'no_certified_teacher_candidate'
             break
-        route = max(routes, key=lambda rt: _score(rt, None, TTC_WEIGHT))
-        action = route.actions[0]
         env.choices, _ = small_search(env.scene, env.belief, [action], 2)
         if not env.choices or env.choices[0].route.actions[0] != action:
             raise ValueError('Teacher action failed its execution certificate')
         _, _, done, _, info = env.step(0)
         if env.history[-1]['request'] != action or env.history[-1]['frame'] != frame:
             raise ValueError('Unexpected executed teacher hold')
-        row.update(action=action, planned_frames=len(route.actions)*HOLD, after=env.frame)
+        row.update(action=action, after=env.frame)
         if done:
             reason = info['outcome']
             break

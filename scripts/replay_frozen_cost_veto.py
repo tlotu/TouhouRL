@@ -6,7 +6,7 @@ from pathlib import Path
 import torch
 
 from scripts.collect_added_departures import LIVE
-from scripts.evaluate_harmful_departures import (CoverageEnv, DIRECT, FIELDS, HarmVeto, MOTION, RIDGE,
+from scripts.evaluate_harmful_departures import (CoverageEnv, DIRECT, FEATURE_SETS, VETO_CLASSES, MOTION, RIDGE,
                                                 RUN, digest, fingerprint, fit_veto, load_capture, load_models,
                                                 load_worker, prepare, save, summary)
 
@@ -14,7 +14,12 @@ from scripts.evaluate_harmful_departures import (CoverageEnv, DIRECT, FIELDS, Ha
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
-    out = parser.parse_args().output
+    parser.add_argument('--context-labels', type=Path, nargs=2, metavar=('PLANNER', 'TIMING'))
+    parser.add_argument('--margin-only', action='store_true', help='Use only the score margin from context labels')
+    args = parser.parse_args()
+    if args.margin_only and not args.context_labels:
+        parser.error('Margin comparison requires context labels')
+    out = args.output
     out.mkdir(exist_ok=False)
     torch.set_num_threads(1)
     prior_plan = Path('runs/hrl-young-protected-departures-unrestricted-frozen-001.json')
@@ -24,17 +29,26 @@ def main():
             or plan['training'] != digest(DIRECT)):
         raise ValueError('Direct comparator inputs changed')
     rows, labels = [], {}
-    for name in ('planner', 'timing'):
-        path = Path(f'runs/hrl-young-harm-labels-{name}-001.json')
+    source_mode = 'context' if args.context_labels else 'base'
+    mode = 'margin' if args.margin_only else source_mode
+    paths = args.context_labels or [Path(f'runs/hrl-young-harm-labels-{n}-001.json') for n in ('planner', 'timing')]
+    groups = set()
+    for path in paths:
         source = json.loads(path.read_text())
-        if source['direct'] != digest(DIRECT) or source['labels']:
+        if source['direct'] != digest(DIRECT) or source['labels'] or source['fields'] != FEATURE_SETS[source_mode]:
             raise ValueError('Incorrect geometric labels')
         labels[str(path)] = digest(path)
         for group in source['episodes']:
-            rows.extend(dict(fingerprint=group['fingerprint'], **r) for r in group['states'].values())
+            if group['fingerprint'] in groups:
+                raise ValueError('Duplicate training episode')
+            groups.add(group['fingerprint'])
+            rows.extend(dict(r, fingerprint=group['fingerprint'], features=r['features'][:len(FEATURE_SETS[mode])])
+                        for r in group['states'].values())
+    if groups != {c['fingerprint'] for c in json.loads(DIRECT.read_text())['rows']}:
+        raise ValueError('Missing training episode')
     gate = fit_veto(rows, 'frame-cost')
     frozen = out/'frozen.json'
-    save(frozen, dict(gate=gate, ridge=RIDGE, fields=FIELDS, threshold=0.5, labels=labels,
+    save(frozen, dict(gate=gate, ridge=RIDGE, fields=FEATURE_SETS[mode], threshold=0.5, labels=labels,
                       ranker=plan['ranker'], direct=digest(prior_plan)))
     gate = json.loads(frozen.read_text())['gate']
     archive = Path('runs/hrl-young-harm-held-001.json')
@@ -56,7 +70,7 @@ def main():
             anchor.reset(seed=0, options=dict(episode=0, frame=c['start'], delay=c['delay']))
             row = dict(episode=ep.number, start=c['start'], delay=c['delay'], fingerprint=h, prior=c['candidate'])
             for name, rule in [('direct', None), ('cost', gate)]:
-                env = prepare(anchor, ranker, rule, c['delay'], env_class=HarmVeto)
+                env = prepare(anchor, ranker, rule, c['delay'], env_class=VETO_CLASSES[mode])
                 while True:
                     _, _, done, _, info = env.step(0)
                     if done:

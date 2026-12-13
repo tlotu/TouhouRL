@@ -11,12 +11,13 @@ import torch
 from scripts.audit_departure_stop_recovery import RankedDeparture, stop_state
 from scripts.audit_protected_departures import RUN, branch
 from scripts.audit_sequence_pilot_handoffs import PILOT, prepare, selected
-from scripts.collect_idle_departures import FIELDS, features
+from scripts.collect_idle_departures import FIELDS
 from scripts.compare_verified_order import CoverageEnv, GeometryOrder, MOTION, fingerprint, load_capture, load_models, load_worker, summarize
 from scripts.distill_protected_sequence import demonstrations, protection, save, train
 from scripts.train_idle_departure_gate import GAIN_CAP, RIDGE, fit, predict, weighted_ridge
 from scripts.train_replay_hrl import digest
 from scripts.audit_departure_handoffs import FROZEN
+from scripts.evaluate_idle_departure_gate import CONTEXT_FIELDS, ContextOrder
 
 
 DIRECT = Path('runs/hrl-young-protected-departures-unrestricted-001.json')
@@ -36,6 +37,7 @@ def fit_veto(rows, objective):
         raise ValueError('Unknown veto objective')
     targets, costs = zip(*(idle_target_and_cost(r['delta']) for r in rows))
     costs = costs if objective == 'frame-cost' else [1] * len(rows)
+    costs = [c * r.get('state_weight', 1.) for r, c in zip(rows, costs)]
     totals = Counter()
     for row, cost in zip(rows, costs):
         totals[row['fingerprint']] += cost
@@ -55,14 +57,30 @@ def should_veto(gate, x):
 
 
 class HarmVeto(RankedDeparture):
+    def _veto_input(self, x):
+        return x
+
     def _select(self, geometry, details):
         move = GeometryOrder._select(self, geometry, details)
         if details['first'] == 0 and move != 0:
-            x = features(geometry, move, self.belief)
+            x = self._gate_features(geometry, move, details)
             details.update(move=move, departure_features=x)
-            if should_veto(self.gate, x):
+            if should_veto(self.gate, self._veto_input(x)):
                 details['proposed'] = 0
         return details['proposed']
+
+
+class ContextHarmVeto(ContextOrder, HarmVeto):
+    """Use the existing rank scores and causal clearance changes in the veto."""
+
+
+class MarginHarmVeto(ContextHarmVeto):
+    def _veto_input(self, x):
+        return x[:len(FIELDS) + 1]
+
+
+VETO_CLASSES = {'base': HarmVeto, 'margin': MarginHarmVeto, 'context': ContextHarmVeto}
+FEATURE_SETS = {'base': FIELDS, 'margin': FIELDS + CONTEXT_FIELDS[:1], 'context': FIELDS + CONTEXT_FIELDS}
 
 
 def signature(env):
@@ -86,24 +104,42 @@ def reference_states(anchor, model, gate, case):
             return seen
 
 
-def trajectory(anchor, model, gate, case, roots, cache, reference, *, label_all):
+def trajectory(anchor, model, gate, case, roots, cache, reference, *, label_all, env_class=HarmVeto,
+               archived=None):
     delay = case['delay']
-    env = prepare(anchor, model, gate, delay, env_class=HarmVeto)
+    env = prepare(anchor, model, gate, delay, env_class=env_class)
     visits = []
     while True:
         d = env.audit[-1]
         if 'move' in d:
-            key = signature(env)
+            base_key = signature(env)
+            key = base_key
+            if isinstance(env, ContextHarmVeto):
+                payload = json.dumps([base_key, d['departure_features'][len(FIELDS):]])
+                key = hashlib.sha256(payload.encode()).hexdigest()
             move = d['move']
             veto = selected(env) == 0
             visits.append(dict(state=key, frame=env.frame, outside_reference=key not in reference, veto=veto))
+            if archived is not None:
+                visits[-1]['base_state'] = base_key
             if label_all or veto:
-                if key not in roots:
+                model_input = env._veto_input(d['departure_features'])
+                if archived is not None and key not in roots:
+                    prior = archived[base_key]
+                    if prior['features'] != d['departure_features'][:len(FIELDS)] or prior['move'] != move:
+                        raise ValueError('Original geometry or features differ')
+                    if any(r['base_state'] == base_key for r in roots.values()):
+                        for lag, arm in enumerate(prior['arms']):
+                            for name, action in [('idle', 0), ('move', move)]:
+                                if branch(env, action, lag, cache) != arm[name]:
+                                    raise ValueError('Archived continuation differs on temporal variant')
+                    roots[key] = dict(prior, base_state=base_key, features=model_input)
+                elif key not in roots:
                     arms = [{n: branch(env, a, lag, cache) for n, a in [('idle', 0), ('move', move)]}
                             for lag in (0, 1)]
-                    roots[key] = dict(frame=env.frame, position=env.position.tolist(), features=d['departure_features'],
+                    roots[key] = dict(frame=env.frame, position=env.position.tolist(), features=model_input,
                                       move=move, arms=arms, delta=[a['move']['end']-a['idle']['end'] for a in arms])
-                if roots[key]['move'] != move or roots[key]['features'] != d['departure_features']:
+                if roots[key]['move'] != move or roots[key]['features'] != model_input:
                     raise ValueError('Departure state mismatch')
         _, _, done, _, info = env.step(0)
         if done:
@@ -126,7 +162,14 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--labels', type=Path, nargs=2)
     parser.add_argument('--objective', choices=['two-gains', 'equal-cost', 'frame-cost'], default='two-gains')
+    parser.add_argument('--features', choices=FEATURE_SETS, default='base')
+    parser.add_argument('--attach-context', action='store_true',
+                        help='Reproduce geometric paths and attach features to their archived labels')
     args = parser.parse_args()
+    if args.attach_context and (not args.labels or args.features != 'context' or args.objective != 'two-gains'):
+        parser.error('Attaching context requires geometry labels, context features, and no fitted veto')
+    if args.features != 'base' and not args.labels:
+        parser.error('Extended features require labels')
     if args.objective != 'two-gains' and not args.labels:
         parser.error('A veto objective requires geometric reference labels')
     if args.output.exists():
@@ -149,15 +192,22 @@ def main():
             labels = json.loads(path.read_text())
             if labels['direct'] != digest(DIRECT) or labels['labels']:
                 raise ValueError('Incorrect source labels')
+            expected_fields = FIELDS if args.attach_context or args.features == 'base' else FEATURE_SETS['context']
+            if labels['fields'] != expected_fields:
+                raise ValueError('Label feature schema differs')
             for group in labels['episodes']:
                 h = group['fingerprint']
                 if h in groups:
                     raise ValueError('Duplicate episode')
                 groups[h] = group
-                rows.extend(dict(fingerprint=h, **r) for r in group['states'].values())
+                for r in group['states'].values():
+                    if len(r['features']) != len(expected_fields):
+                        raise ValueError('Label feature count differs')
+                    rows.append(dict(r, fingerprint=h, features=r['features'][:len(FEATURE_SETS[args.features])]))
         if set(groups) != {c['fingerprint'] for c in ref['rows']}:
             raise ValueError('Incomplete label cohort')
-        gates_fit = {h:fit_veto([r for r in rows if r['fingerprint'] != h], args.objective) for h in groups}
+        if not args.attach_context:
+            gates_fit = {h:fit_veto([r for r in rows if r['fingerprint'] != h], args.objective) for h in groups}
     demos = []
     for filename, checksum in pilot['teacher_sources'].items():
         path = Path(filename)
@@ -190,15 +240,30 @@ def main():
                 reference = {v['state'] for v in origin['visits']}
             else:
                 reference = reference_states(anchor, model, gates[h], c)
-            paths.append(trajectory(anchor, model, gates_fit.get(h), c, states, cache, reference,
-                                    label_all=not args.labels))
+            run = trajectory(anchor, model, gates_fit.get(h), c, states, cache, reference,
+                             label_all=not args.labels or args.attach_context, env_class=VETO_CLASSES[args.features],
+                             archived=groups[h]['states'] if args.attach_context else None)
+            if args.attach_context:
+                if [v['base_state'] for v in run['visits']] != [v['state'] for v in origin['visits']]:
+                    raise ValueError('Original geometric visit sequence differs')
+                for v, previous in zip(run['visits'], origin['visits']):
+                    v['outside_reference'] = previous['outside_reference']
+            paths.append(run)
             print(ep.number, c['start'], c['delay'], len(states), paths[-1]['result']['end'], flush=True)
+        if args.attach_context:
+            variants = Counter(r['base_state'] for r in states.values())
+            if variants.keys() != groups[h]['states'].keys():
+                raise ValueError('Missing geometric state')
+            for r in states.values():
+                r['state_weight'] = 1 / variants[r['base_state']]
         records.append(dict(fingerprint=h, episode=ep.number, states=states, paths=paths, gate=gates_fit.get(h)))
     if sum(len(g['paths']) for g in records) != (12 if args.source == 'planner' else 8):
         raise ValueError('Missing paths')
-    save(args.output, dict(source=source, direct=digest(DIRECT), fields=FIELDS, objective=args.objective,
+    inputs = {str(p):digest(p) for p in args.labels or []}
+    save(args.output, dict(source=source, direct=digest(DIRECT), fields=FEATURE_SETS[args.features], objective=args.objective,
                            gain_cap=GAIN_CAP if args.objective == 'two-gains' else None, ridge=RIDGE,
-                           labels={str(p):digest(p) for p in args.labels or []}, episodes=records))
+                           labels={} if args.attach_context else inputs,
+                           enriched_from=inputs if args.attach_context else {}, episodes=records))
 
 
 if __name__ == '__main__':
