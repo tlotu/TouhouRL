@@ -69,13 +69,16 @@ class ShadowInputTracker:
 
 
 class BudgetStudentShadow(LaserEvaluationCommitment):
-    def __init__(self, *args, ranker, capture_started, feature_transform=None, **kwargs):
+    def __init__(self, *args, ranker, capture_started, feature_transform=None, fallback=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.ranker = ranker
         self.capture_started = capture_started
         self.tracker = ShadowInputTracker()
         self.samples = []
         self.feature_transform = feature_transform
+        self.fallback = fallback
+        if fallback is not None and feature_transform is None:
+            raise ValueError('Fallback needs the temporal student')
         self.previous_features = self.previous_frame = None
 
     def __call__(self, obs):
@@ -98,15 +101,20 @@ class BudgetStudentShadow(LaserEvaluationCommitment):
         prepared = perf_counter()
         with torch.inference_mode():
             scores = self.ranker(torch.from_numpy(features)).numpy()
-        ranked = sorted(allowed,key=lambda a:(-scores[a],a))[:2]
+        ranking = sorted(allowed,key=lambda a:(-scores[a],a))
+        ranked = ranking[:2]
         inferred = perf_counter()
-        choices,checked = small_search(self.scene,belief,ranked,2)
+        extra = {}
+        if self.fallback is None:
+            choices,checked = small_search(self.scene,belief,ranked,2)
+        else:
+            choices,checked,extra = self.fallback(self.scene,belief,ranking,self.since,features,history)
         ready = perf_counter()
         self.last['budget_shadow'] = dict(status='measured',shortlist=ranked,checked=checked,
             proposed=choices[0].route.actions[0] if choices else None,
             features_ms=(prepared-start)*1000,rank_ms=(inferred-prepared)*1000,
             search_ms=(ready-inferred)*1000,
-            read_to_ready_ms=None if self.read_start is None else (ready-self.read_start)*1000)
+            read_to_ready_ms=None if self.read_start is None else (ready-self.read_start)*1000, **extra)
         if self.feature_transform is not None:
             self.last['budget_shadow']['has_previous_decision'] = continuous
         return action
@@ -114,6 +122,8 @@ class BudgetStudentShadow(LaserEvaluationCommitment):
     def annotate(self,row):
         if row['event']=='reset':
             self.tracker = ShadowInputTracker()
+            if self.fallback is not None:
+                self.fallback.reset()
             self.previous_features = self.previous_frame = None
         row = super().annotate(row)
         if row['event']!='transition':

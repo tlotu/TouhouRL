@@ -24,8 +24,9 @@ def main():
     parser.add_argument('--candidate-slack',type=float,default=1.,
                         help='Evaluation-only clearance loss from best, in pixels (0-8)')
     planners=parser.add_mutually_exclusive_group()
-    planners.add_argument('--budget-student-shadow',nargs='?',const='original',choices=('original','motion-delta'),
-                          help='Profile the frozen two-proposal student while the baseline sends input')
+    planners.add_argument('--budget-student-shadow',nargs='?',const='original',
+                          choices=('original','motion-delta','sequential','batch-five'),
+                          help='Profile a frozen student while the baseline sends input')
     planners.add_argument('--planner-shadow',action='store_true',
                           help='Log budgeted planner proposals alongside baseline actions')
     planners.add_argument('--planner-buffered-shadow',action='store_true',
@@ -102,10 +103,10 @@ def main():
         if model_hash!=report['sources'][str(BASE)] or config['hold_frames']!=4 or args.batch_multi_key_input:
             parser.error('Student requires its frozen actor, four-frame holds and sequential input')
         torch.set_num_threads(1)
-        ranker = load_student(PREVIOUS,parent['checkpoint'],parent['sha256'],parent['inputs'])
         controller = BudgetStudentShadow
         shadow_config = {'budget_student_shadow':parent['sha256']}
         feature_transform = None
+        fallback = None
         if args.budget_student_shadow == 'motion-delta':
             from scripts.compare_motion_shadow import load_models
             from scripts.train_budget_motion_delta import augment
@@ -113,6 +114,13 @@ def main():
             ranker = models['motion']
             feature_transform = augment
             shadow_config.update(budget_student_shadow=hashes['motion'], budget_comparison=hashes)
+        elif args.budget_student_shadow in ('sequential','batch-five'):
+            from scripts.sequential_shadow import frozen_shadow
+            from scripts.train_budget_motion_delta import augment
+            ranker, fallback, shadow_config = frozen_shadow(model_hash,args.budget_student_shadow)
+            feature_transform = augment
+        else:
+            ranker = load_student(PREVIOUS,parent['checkpoint'],parent['sha256'],parent['inputs'])
     cached_mode = 'intervene' if args.planner_intervene else 'shadow' if args.planner_cache_shadow else None
     if cached_mode:
         from agent.laser_cached import CACHE_CONFIG,CachedLaserCommitment
@@ -160,7 +168,7 @@ def main():
                     duration = session.timing.get('sample_read_seconds')
                     return (session.sample_received_at-duration, duration) if duration is not None else (None,None)
                 cached_options = dict(ranker=ranker,capture_started=sample_read_interval,
-                                      feature_transform=feature_transform)
+                                        feature_transform=feature_transform,fallback=fallback)
             logits=learner.action_logits
             if args.planner_buffered_shadow or args.planner_async_shadow:
                 def capture_started():
